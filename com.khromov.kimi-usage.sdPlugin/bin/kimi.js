@@ -1,14 +1,14 @@
 // Fetch, parse and draw the Kimi Code quota. No Stream Deck code lives here,
 // so test/test.mjs can exercise all of it with plain Node.
 
-export const USER_AGENT = "streamdeck-kimi-usage/1.0";
+export const USER_AGENT = "streamdeck-kimi-usage/1.1";
 
 // Kimi runs two separate sides; an API key only works on the side it was
 // created on. "global" is kimi.ai, "cn" (mainland China) is kimi.com.
 export const HOSTS = { global: "api.kimi.ai", cn: "api.kimi.com" };
 
 export class KimiError extends Error {
-  /** kind: "auth" | "rate" | "http" | "network" | "parse" */
+  /** kind: "auth" | "rate" | "http" | "network" | "parse", and for pi's login: "nologin" | "login" | "busy" */
   constructor(kind, message, status) {
     super(message);
     this.kind = kind;
@@ -27,11 +27,11 @@ export function regionsToTry(region, lastGood) {
  * other, because that is what a key from the other side gets back.
  * Resolves to { region, usage }.
  */
-export async function fetchUsage({ apiKey, region = "auto", lastGood, timeoutMs = 15000, fetchImpl = fetch }) {
+export async function fetchUsage({ apiKey, region = "auto", lastGood, headers = {}, timeoutMs = 15000, fetchImpl = fetch }) {
   let lastError;
   for (const r of regionsToTry(region, lastGood)) {
     try {
-      const payload = await fetchOnce(HOSTS[r], apiKey, timeoutMs, fetchImpl);
+      const payload = await fetchOnce(HOSTS[r], apiKey, headers, timeoutMs, fetchImpl);
       return { region: r, usage: parseUsage(payload) };
     } catch (error) {
       lastError = error;
@@ -41,14 +41,15 @@ export async function fetchUsage({ apiKey, region = "auto", lastGood, timeoutMs 
   throw lastError;
 }
 
-async function fetchOnce(host, apiKey, timeoutMs, fetchImpl) {
+async function fetchOnce(host, apiKey, extraHeaders, timeoutMs, fetchImpl) {
   let res;
   try {
     res = await fetchImpl(`https://${host}/coding/v1/usages`, {
       headers: {
+        "User-Agent": USER_AGENT,
+        ...extraHeaders,
         Authorization: `Bearer ${apiKey}`,
         Accept: "application/json",
-        "User-Agent": USER_AGENT,
       },
       signal: AbortSignal.timeout(timeoutMs),
     });

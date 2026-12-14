@@ -15,11 +15,29 @@ that instead).
 
 ## Setup
 
-1. Create an API key in the Kimi Code Console → API Keys.
-2. Drag **Kimi Usage** onto a key and paste the key into **API key**.
-   Key, region and interval are shared by every Kimi key.
-3. Region: **Auto-detect** tries kimi.ai (global) first, then kimi.com (mainland
-   China). A key only works on the side it was created on.
+Drag **Kimi Usage** onto a key. That's it if you use pi with
+[pi-provider-kimi-code](https://github.com/Leechael/pi-provider-kimi-code)
+and have run `/login kimi-coding`: the plugin borrows that login, and the
+region follows pi's (`~/.pi/providers/kimi-coding/config.json`).
+
+Otherwise paste a Kimi Code API key (Kimi Code Console → API Keys) into
+**API key**. Region **Auto-detect** then tries kimi.ai (global) first, then
+kimi.com (mainland China); a key only works on the side it was created on.
+Settings are shared by every Kimi key.
+
+### Sharing pi's login
+
+Kimi rotates refresh tokens, so the plugin behaves like one more pi process
+(`bin/pi-login.js`, mirroring pi-provider-kimi-code):
+
+- It uses whichever stored access token is still valid, from `~/.pi/agent/auth.json`
+  or the shared `~/.kimi-code/credentials/kimi-code.json`. No lock, no writes.
+- Only when all of them have expired does it take pi's locks (`auth.json.lock`,
+  then `~/.kimi-code/oauth/kimi-code.lock`, proper-lockfile style), re-read, refresh
+  once, and write the new pair to both files, leaving every other entry in
+  `auth.json` as it was.
+- If Kimi refuses the login, the key says so ("Login expired" means run
+  `/login kimi-coding` in pi); it never retries in a loop.
 
 ## How it works
 

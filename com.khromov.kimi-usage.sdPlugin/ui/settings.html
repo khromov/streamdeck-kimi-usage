@@ -22,6 +22,7 @@
   .meta { color: #8a8a8a; }
   .hint { color: #8a8a8a; line-height: 1.45; margin: 10px 0 0 108px; }
   a { color: #4ea1ff; text-decoration: none; cursor: pointer; }
+  code { color: #c8c8c8; }
 </style>
 </head>
 <body>
@@ -33,7 +34,7 @@
     </select></div></div>
 
   <div class="row"><label for="apiKey">API key</label>
-    <div class="ctl"><input id="apiKey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false"></div></div>
+    <div class="ctl"><input id="apiKey" type="password" placeholder="Optional: uses pi's login" autocomplete="off" spellcheck="false"></div></div>
 
   <div class="row"><label for="region">Region</label>
     <div class="ctl"><select id="region">
@@ -55,10 +56,10 @@
   <div class="row" style="align-items: flex-start"><label style="padding-top: 6px">Status</label>
     <div class="ctl"><div id="status" class="status">…</div><div id="meta" class="meta"></div></div></div>
 
-  <p class="hint">Key, region and check interval are shared by all Kimi keys.
-    Pressing a key checks right away.<br>
-    Use a <a data-url="https://www.kimi.com/help/kimi-code/membership-guide">Kimi Code API key</a>
-    (Kimi Code Console → API Keys).</p>
+  <p class="hint">Leave the API key empty to use the Kimi login pi already has
+    (<code>/login kimi-coding</code>); region then follows pi's setting.
+    Or paste a <a data-url="https://www.kimi.com/help/kimi-code/membership-guide">Kimi Code API key</a>.<br>
+    These settings are shared by all Kimi keys. Pressing a key checks right away.</p>
 
 <script>
   let socket, context, actionUUID;
@@ -101,7 +102,7 @@
     clearTimeout(keyTimer);
     const value = $("apiKey").value.trim().replace(/^Bearer\s+/i, "");
     if (value !== (globals.apiKey || "")) {
-      showStatus({ tone: "info", text: value ? "Checking…" : "Paste your Kimi Code API key above." });
+      showStatus({ tone: "info", text: "Checking…" });
       saveGlobals({ apiKey: value });
     }
   }
