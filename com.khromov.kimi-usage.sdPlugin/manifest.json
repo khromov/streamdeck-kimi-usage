@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.khromov.kimi-usage",
+  "Name": "Kimi Usage",
+  "Version": "1.0.0.0",
+  "Author": "khromov",
+  "Description": "Shows how much of your Kimi Code 5-hour and weekly quota is left.",
+  "Icon": "imgs/plugin",
+  "Category": "Kimi Usage",
+  "CategoryIcon": "imgs/category",
+  "CodePath": "bin/plugin.js",
+  "Nodejs": {
+    "Version": "24"
+  },
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "6.6"
+  },
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "12"
+    }
+  ],
+  "Actions": [
+    {
+      "UUID": "com.khromov.kimi-usage.usage",
+      "Name": "Kimi Usage",
+      "Tooltip": "How much of the Kimi Code 5-hour and weekly quota is left. Press to check now.",
+      "Icon": "imgs/action",
+      "PropertyInspectorPath": "ui/settings.html",
+      "Controllers": ["Keypad"],
+      "SupportedInMultiActions": false,
+      "States": [
+        {
+          "Image": "imgs/key",
+          "ShowTitle": false
+        }
+      ]
+    }
+  ]
+}

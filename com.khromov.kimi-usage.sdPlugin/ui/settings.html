@@ -1,0 +1,141 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Kimi Usage</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 4px 8px 12px 0; background: #2d2d2d; color: #d8d8d8;
+         font: 9pt -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+  .row { display: flex; align-items: center; min-height: 32px; }
+  .row > label { flex: 0 0 96px; text-align: right; padding-right: 12px; color: #9a9a9a; }
+  .row > .ctl { flex: 1; min-width: 0; }
+  select, input, button { box-sizing: border-box; width: 100%; height: 26px; border: 0; border-radius: 3px;
+         background: #3d3d3d; color: #d8d8d8; font: inherit; padding: 0 6px; outline: none; }
+  input:focus, select:focus { box-shadow: 0 0 0 1px #6b6b6b; }
+  button { cursor: pointer; width: auto; padding: 0 14px; }
+  button:active { background: #4a4a4a; }
+  .status { white-space: pre-line; line-height: 1.45; padding: 6px 0; }
+  .status.ok { color: #d8d8d8; }
+  .status.warn { color: #ffd60a; }
+  .status.error { color: #ff6b61; }
+  .meta { color: #8a8a8a; }
+  .hint { color: #8a8a8a; line-height: 1.45; margin: 10px 0 0 108px; }
+  a { color: #4ea1ff; text-decoration: none; cursor: pointer; }
+</style>
+</head>
+<body>
+  <div class="row"><label for="window">Show</label>
+    <div class="ctl"><select id="window">
+      <option value="both">5-hour + weekly</option>
+      <option value="5h">5-hour only</option>
+      <option value="weekly">Weekly only</option>
+    </select></div></div>
+
+  <div class="row"><label for="apiKey">API key</label>
+    <div class="ctl"><input id="apiKey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false"></div></div>
+
+  <div class="row"><label for="region">Region</label>
+    <div class="ctl"><select id="region">
+      <option value="auto">Auto-detect</option>
+      <option value="global">Global (kimi.ai)</option>
+      <option value="cn">China (kimi.com)</option>
+    </select></div></div>
+
+  <div class="row"><label for="refreshMinutes">Check</label>
+    <div class="ctl"><select id="refreshMinutes">
+      <option value="1">Every minute</option>
+      <option value="2">Every 2 minutes</option>
+      <option value="5">Every 5 minutes</option>
+      <option value="10">Every 10 minutes</option>
+    </select></div></div>
+
+  <div class="row"><label></label><div class="ctl"><button id="refresh">Check now</button></div></div>
+
+  <div class="row" style="align-items: flex-start"><label style="padding-top: 6px">Status</label>
+    <div class="ctl"><div id="status" class="status">…</div><div id="meta" class="meta"></div></div></div>
+
+  <p class="hint">Key, region and check interval are shared by all Kimi keys.
+    Pressing a key checks right away.<br>
+    Use a <a data-url="https://www.kimi.com/help/kimi-code/membership-guide">Kimi Code API key</a>
+    (Kimi Code Console → API Keys).</p>
+
+<script>
+  let socket, context, actionUUID;
+  let settings = {};
+  let globals = {};
+  const $ = (id) => document.getElementById(id);
+
+  function send(message) {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  }
+
+  function fill() {
+    $("window").value = settings.window || "both";
+    if (document.activeElement !== $("apiKey")) $("apiKey").value = globals.apiKey || "";
+    $("region").value = globals.region || "auto";
+    $("refreshMinutes").value = String(globals.refreshMinutes || 2);
+  }
+
+  function saveGlobals(patch) {
+    globals = Object.assign({}, globals, patch);
+    send({ event: "setGlobalSettings", context, payload: globals });
+    send({ event: "sendToPlugin", action: actionUUID, context, payload: { cmd: "reloadGlobals" } });
+  }
+
+  function showStatus(s) {
+    $("status").className = "status " + (s.tone || "info");
+    $("status").textContent = (s.stale ? "Showing last good numbers.\n" : "") + s.text;
+    const meta = [];
+    if (s.via) meta.push("via " + s.via);
+    if (s.updated) meta.push("updated " + s.updated);
+    $("meta").textContent = meta.join(" · ");
+  }
+
+  $("window").addEventListener("change", (e) => {
+    settings = Object.assign({}, settings, { window: e.target.value });
+    send({ event: "setSettings", context, payload: settings });
+  });
+  let keyTimer;
+  function saveKey() {
+    clearTimeout(keyTimer);
+    const value = $("apiKey").value.trim().replace(/^Bearer\s+/i, "");
+    if (value !== (globals.apiKey || "")) {
+      showStatus({ tone: "info", text: value ? "Checking…" : "Paste your Kimi Code API key above." });
+      saveGlobals({ apiKey: value });
+    }
+  }
+  // Save shortly after typing/pasting stops, so closing the panel never loses the key.
+  $("apiKey").addEventListener("input", () => { clearTimeout(keyTimer); keyTimer = setTimeout(saveKey, 700); });
+  $("apiKey").addEventListener("change", saveKey);
+  $("region").addEventListener("change", (e) => saveGlobals({ region: e.target.value }));
+  $("refreshMinutes").addEventListener("change", (e) => saveGlobals({ refreshMinutes: Number(e.target.value) }));
+  $("refresh").addEventListener("click", () => {
+    showStatus({ tone: "info", text: "Checking…" });
+    send({ event: "sendToPlugin", action: actionUUID, context, payload: { cmd: "refresh" } });
+  });
+  document.querySelectorAll("a[data-url]").forEach((a) =>
+    a.addEventListener("click", () => send({ event: "openUrl", payload: { url: a.dataset.url } })));
+
+  // Stream Deck calls this when it loads the panel.
+  window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, info, actionInfo) => {
+    context = uuid;
+    const action = JSON.parse(actionInfo);
+    actionUUID = action.action;
+    settings = (action.payload && action.payload.settings) || {};
+    fill();
+    socket = new WebSocket("ws://127.0.0.1:" + port);
+    socket.onopen = () => {
+      send({ event: registerEvent, uuid });
+      send({ event: "getGlobalSettings", context: uuid });
+    };
+    socket.onmessage = (event) => {
+      const m = JSON.parse(event.data);
+      if (m.event === "didReceiveGlobalSettings") { globals = (m.payload && m.payload.settings) || {}; fill(); }
+      else if (m.event === "didReceiveSettings") { settings = (m.payload && m.payload.settings) || {}; fill(); }
+      else if (m.event === "sendToPropertyInspector" && m.payload && m.payload.type === "status") showStatus(m.payload);
+    };
+  };
+</script>
+</body>
+</html>
