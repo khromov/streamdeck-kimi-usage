@@ -1,8 +1,8 @@
 // Stream Deck glue: talks the plugin WebSocket protocol directly (Node 24 has
 // WebSocket and fetch built in), so the plugin has no dependencies and no build.
 //
-// Auth: a Kimi Code API key if one is set, otherwise the Kimi login pi already
-// has (see pi-login.js), so normally there is nothing to configure.
+// Login (setting "source"): the official Kimi Code CLI's login, pi's Kimi login
+// (both borrowed, see login.js), or a pasted Kimi Code API key.
 //
 // One shared fetch feeds every Kimi key on every page. Keys redraw every 30 s
 // so the reset countdowns move; the API is polled every N minutes (setting),
@@ -12,7 +12,7 @@ import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as kimi from "./kimi.js";
-import { createPiLogin } from "./pi-login.js";
+import { createLogin, SOURCE_NAMES } from "./login.js";
 
 const LOG_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "logs");
 const LOG_FILE = join(LOG_DIR, "kimi-usage.log");
@@ -30,9 +30,12 @@ function log(...parts) {
   } catch {}
 }
 
-const piLogin = createPiLogin({ log: (message) => log("pi login:", message) });
-let lastForcedRefreshAt = 0;
-let loggedExpiry = 0;
+const logins = {
+  "kimi-code": createLogin({ source: "kimi-code", log: (message) => log("kimi-code login:", message) }),
+  pi: createLogin({ source: "pi", log: (message) => log("pi login:", message) }),
+};
+const lastForcedRefreshAt = { "kimi-code": 0, pi: 0 };
+const loggedExpiry = { "kimi-code": 0, pi: 0 };
 
 // Stream Deck starts us with: -port N -pluginUUID X -registerEvent Y -info {...}
 const args = {};
@@ -65,8 +68,13 @@ function normalizeGlobals(raw = {}) {
   const region = ["auto", "global", "cn"].includes(raw.region) ? raw.region : "auto";
   const minutes = Number(raw.refreshMinutes);
   const refreshMinutes = [1, 2, 5, 10].includes(minutes) ? minutes : 2;
-  return { apiKey, region, refreshMinutes };
+  // Settings from before the source picker: a saved key meant "API key", none meant pi.
+  const source = ["kimi-code", "pi", "apikey"].includes(raw.source) ? raw.source : apiKey ? "apikey" : "pi";
+  return { source, apiKey, region, refreshMinutes };
 }
+
+/** Everything that decides whose quota is shown; a change drops cached numbers. */
+const authKey = (g = globals) => `${g.source}\n${g.source === "apikey" ? g.apiKey : ""}\n${g.region}`;
 
 const intervalMs = () => globals.refreshMinutes * 60_000;
 
@@ -95,7 +103,7 @@ async function handle(m) {
   switch (m.event) {
     case "didReceiveGlobalSettings": {
       const next = normalizeGlobals(m.payload?.settings);
-      const authChanged = next.apiKey !== globals.apiKey || next.region !== globals.region;
+      const authChanged = authKey(next) !== authKey(globals);
       const firstLoad = !globalsLoaded;
       globals = next;
       globalsLoaded = true;
@@ -173,25 +181,25 @@ function stopTicking() {
 function refresh(reason) {
   if (!globalsLoaded) return Promise.resolve();
   if (inFlight) return inFlight;
-  const auth = `${globals.apiKey}\n${globals.region}`;
+  const auth = authKey();
   inFlight = (async () => {
     cache.attemptAt = Date.now();
     try {
-      const { region, usage, source } = globals.apiKey ? await viaApiKey() : await viaPiLogin();
-      if (auth !== `${globals.apiKey}\n${globals.region}`) return; // key changed mid-flight
+      const { region, usage, source } = globals.source === "apikey" ? await viaApiKey() : await viaLogin(logins[globals.source]);
+      if (auth !== authKey()) return; // key changed mid-flight
       Object.assign(cache, { usage, region, source, fetchedAt: Date.now(), error: null });
       log(`ok (${reason}) via ${kimi.HOSTS[region]} with ${source}: ${kimi.describe(usage)}`);
     } catch (error) {
-      if (auth !== `${globals.apiKey}\n${globals.region}`) return;
+      if (auth !== authKey()) return;
       cache.error = error instanceof kimi.KimiError ? error : new kimi.KimiError("network", String(error?.message ?? error));
       // Never keep showing numbers under a key or login that no longer works.
-      if (["auth", "login", "nologin"].includes(cache.error.kind)) cache.usage = null;
+      if (["auth", "login", "nologin", "nokey"].includes(cache.error.kind)) cache.usage = null;
       log(`failed (${reason}): ${cache.error.kind}: ${cache.error.message}`);
     }
   })().finally(() => {
     inFlight = null;
     // The key or region changed while this fetch ran: its answer was dropped, fetch again.
-    if (auth !== `${globals.apiKey}\n${globals.region}`) return void refresh("settings changed");
+    if (auth !== authKey()) return void refresh("settings changed");
     drawAll();
     sendStatusAll();
   });
@@ -199,32 +207,34 @@ function refresh(reason) {
 }
 
 async function viaApiKey() {
+  if (!globals.apiKey) throw new kimi.KimiError("nokey", "no API key set");
   const result = await kimi.fetchUsage({ apiKey: globals.apiKey, region: globals.region, lastGood: cache.region });
   return { ...result, source: "API key" };
 }
 
-async function viaPiLogin() {
-  // pi is configured for one side (yours: global); a pi token only works there.
-  const region = globals.region !== "auto" ? globals.region : piLogin.region() ?? "auto";
-  const headers = piLogin.deviceHeaders();
+async function viaLogin(login) {
+  // A login only works on the side it was made on (pi and Kimi Code both record which).
+  const region = globals.region !== "auto" ? globals.region : login.region() ?? "auto";
+  const headers = login.deviceHeaders();
+  const name = SOURCE_NAMES[login.source];
   const check = (token) => kimi.fetchUsage({ apiKey: token, region, lastGood: cache.region, headers });
-  const token = await piLogin.getToken();
-  const expiry = piLogin.candidates().find((c) => c.access === token)?.expiresMs ?? 0;
-  if (expiry !== loggedExpiry) {
-    loggedExpiry = expiry;
-    log(`using pi's Kimi login; token valid until ${new Date(expiry).toLocaleString()}`);
+  const token = await login.getToken();
+  const expiry = login.candidates().find((c) => c.access === token)?.expiresMs ?? 0;
+  if (expiry !== loggedExpiry[login.source]) {
+    loggedExpiry[login.source] = expiry;
+    log(`using ${name}; token valid until ${new Date(expiry).toLocaleString()}`);
   }
   try {
-    return { ...(await check(token)), source: "pi login" };
+    return { ...(await check(token)), source: name };
   } catch (error) {
     // Refused although not expired: Kimi revoked it early. Refresh once, but
     // never more than every 30 minutes, so a refusal for some other reason
-    // cannot make the plugin rotate pi's tokens on every poll.
+    // cannot make the plugin rotate the tokens on every poll.
     if (!(error instanceof kimi.KimiError && error.kind === "auth")) throw error;
-    if (Date.now() - lastForcedRefreshAt < FORCED_REFRESH_GAP_MS) throw error;
-    lastForcedRefreshAt = Date.now();
-    log("usage check refused pi's token; refreshing the login once");
-    return { ...(await check(await piLogin.getToken({ rejected: token }))), source: "pi login" };
+    if (Date.now() - lastForcedRefreshAt[login.source] < FORCED_REFRESH_GAP_MS) throw error;
+    lastForcedRefreshAt[login.source] = Date.now();
+    log(`usage check refused the token from ${name}; refreshing the login once`);
+    return { ...(await check(await login.getToken({ rejected: token }))), source: name };
   }
 }
 
@@ -241,10 +251,13 @@ function imageFor(settings) {
   }
   if (cache.error) {
     switch (cache.error.kind) {
-      case "auth": return globals.apiKey
+      case "nokey": return kimi.renderMessage(["Kimi", "Set", "API key"], "warn");
+      case "auth": return globals.source === "apikey"
         ? kimi.renderMessage(["Kimi", "Bad", "API key"], "error")
         : kimi.renderMessage(["Kimi", "Login", "refused"], "error");
-      case "nologin": return kimi.renderMessage(["Kimi", "Log in", "in pi"], "warn");
+      case "nologin": return globals.source === "pi"
+        ? kimi.renderMessage(["Kimi", "Log in", "in pi"], "warn")
+        : kimi.renderMessage(["Kimi", "Run", "kimi login"], "warn");
       case "login": return kimi.renderMessage(["Kimi", "Login", "expired"], "error");
       case "rate": return kimi.renderMessage(["Kimi", "Rate", "limited"], "warn");
       case "network": return kimi.renderMessage(["Kimi", "Offline"], "warn");
@@ -272,15 +285,17 @@ function drawAll() {
 
 function statusPayload() {
   if (inFlight && !cache.usage && !cache.error) return { tone: "info", text: "Checking…" };
-  const using = globals.apiKey ? "API key" : "pi's Kimi login";
+  const using = globals.source === "apikey" ? "API key" : SOURCE_NAMES[globals.source];
+  const relogin = globals.source === "pi" ? "Run /login kimi-coding in pi." : "Run kimi login in a terminal.";
   const via = cache.region ? `${using} · ${cache.region === "global" ? "Global" : "China"} (${kimi.HOSTS[cache.region]})` : using;
   if (cache.error) {
     const kind = cache.error.kind;
     const hint =
-      kind === "nologin" ? "No API key, and pi has no Kimi login. Run /login kimi-coding in pi, or paste an API key."
-        : kind === "login" ? "pi's Kimi login has expired. Run /login kimi-coding in pi."
-        : kind === "busy" ? "pi is refreshing its Kimi login. Will retry in a minute."
-        : kind === "auth" && !globals.apiKey ? "Kimi refused pi's login for the usage check. Will retry; an API key also works."
+      kind === "nokey" ? "Paste your Kimi Code API key above."
+        : kind === "nologin" ? `${globals.source === "pi" ? "pi has no Kimi login" : "The Kimi Code CLI is not logged in"} on this Mac. ${relogin}`
+        : kind === "login" ? `${using[0].toUpperCase()}${using.slice(1)} has expired. ${relogin}`
+        : kind === "busy" ? "Another program is refreshing the login. Will retry in a minute."
+        : kind === "auth" && globals.source !== "apikey" ? `Kimi refused ${using} for the usage check. Will retry.`
         : kind === "auth"
           ? globals.region === "auto"
             ? "Key rejected by both kimi.ai and kimi.com. Check that it is a Kimi Code key."

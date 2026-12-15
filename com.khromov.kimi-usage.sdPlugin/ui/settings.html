@@ -33,8 +33,15 @@
       <option value="weekly">Weekly (or monthly) only</option>
     </select></div></div>
 
-  <div class="row"><label for="apiKey">API key</label>
-    <div class="ctl"><input id="apiKey" type="password" placeholder="Optional: uses pi's login" autocomplete="off" spellcheck="false"></div></div>
+  <div class="row"><label for="source">Login</label>
+    <div class="ctl"><select id="source">
+      <option value="kimi-code">Kimi Code CLI</option>
+      <option value="pi">pi</option>
+      <option value="apikey">API key</option>
+    </select></div></div>
+
+  <div class="row" id="apiKeyRow"><label for="apiKey">API key</label>
+    <div class="ctl"><input id="apiKey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false"></div></div>
 
   <div class="row"><label for="region">Region</label>
     <div class="ctl"><select id="region">
@@ -56,10 +63,13 @@
   <div class="row" style="align-items: flex-start"><label style="padding-top: 6px">Status</label>
     <div class="ctl"><div id="status" class="status">…</div><div id="meta" class="meta"></div></div></div>
 
-  <p class="hint">Leave the API key empty to use the Kimi login pi already has
-    (<code>/login kimi-coding</code>); region then follows pi's setting.
-    Or paste a <a data-url="https://www.kimi.com/help/kimi-code/membership-guide">Kimi Code API key</a>.<br>
-    These settings are shared by all Kimi keys. Pressing a key checks right away.</p>
+  <p class="hint" id="hint-kimi-code">Uses the login of the official Kimi Code CLI
+    (<code>kimi login</code>). Region follows that login.</p>
+  <p class="hint" id="hint-pi">Uses pi's Kimi login (<code>/login kimi-coding</code>).
+    Region follows pi's setting.</p>
+  <p class="hint" id="hint-apikey">Paste a <a data-url="https://www.kimi.com/help/kimi-code/membership-guide">Kimi Code API key</a>
+    (Kimi Code Console → API Keys).</p>
+  <p class="hint">These settings are shared by all Kimi keys. Pressing a key checks right away.</p>
 
 <script>
   let socket, context, actionUUID;
@@ -71,8 +81,17 @@
     if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
   }
 
+  const sourceOf = (g) => g.source || (g.apiKey ? "apikey" : "pi");
+
+  function showSource(source) {
+    $("apiKeyRow").style.display = source === "apikey" ? "" : "none";
+    for (const s of ["kimi-code", "pi", "apikey"]) $("hint-" + s).style.display = s === source ? "" : "none";
+  }
+
   function fill() {
     $("window").value = settings.window || "both";
+    $("source").value = sourceOf(globals);
+    showSource(sourceOf(globals));
     if (document.activeElement !== $("apiKey")) $("apiKey").value = globals.apiKey || "";
     $("region").value = globals.region || "auto";
     $("refreshMinutes").value = String(globals.refreshMinutes || 2);
@@ -109,6 +128,11 @@
   // Save shortly after typing/pasting stops, so closing the panel never loses the key.
   $("apiKey").addEventListener("input", () => { clearTimeout(keyTimer); keyTimer = setTimeout(saveKey, 700); });
   $("apiKey").addEventListener("change", saveKey);
+  $("source").addEventListener("change", (e) => {
+    showSource(e.target.value);
+    showStatus({ tone: "info", text: "Checking…" });
+    saveGlobals({ source: e.target.value });
+  });
   $("region").addEventListener("change", (e) => saveGlobals({ region: e.target.value }));
   $("refreshMinutes").addEventListener("change", (e) => saveGlobals({ refreshMinutes: Number(e.target.value) }));
   $("refresh").addEventListener("click", () => {

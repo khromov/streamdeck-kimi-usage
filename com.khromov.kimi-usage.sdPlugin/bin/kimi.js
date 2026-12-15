@@ -288,17 +288,21 @@ function row(y0, label, window, now, stale) {
   <text x="12" y="${y0 + 22}" font-family="${FONT}" font-size="22" font-weight="700" fill="${text}">${esc(label)}</text>
   <text x="132" y="${y0 + 22}" text-anchor="end" font-family="${FONT}" font-size="22" font-weight="700" fill="${percentColor(left, stale)}">${left === null ? "—" : `${left}%`}</text>
   ${bar(12, y0 + 30, 120, 12, left, stale)}
-  ${reset ? `<text x="12" y="${y0 + 60}" font-family="${FONT}" font-size="15" fill="${C.muted}">reset</text>
-  <text x="132" y="${y0 + 60}" text-anchor="end" font-family="${FONT}" font-size="15" font-weight="700" fill="${C.muted}">${esc(reset)}</text>` : ""}`;
+  ${reset ? `<text x="12" y="${y0 + 58}" font-family="${FONT}" font-size="15" fill="${C.muted}">reset</text>
+  <text x="132" y="${y0 + 58}" text-anchor="end" font-family="${FONT}" font-size="15" font-weight="700" fill="${C.muted}">${esc(reset)}</text>` : ""}`;
 }
 
-/** Both windows, stacked like the Claude key: 5H on top, W (or M) below. */
+/**
+ * Both windows, stacked like the Claude key: 5H on top, W (or M) below.
+ * Rows sit close together, leaving ~12px at the bottom: text nearer the edge
+ * is distorted by the Neo's key lens.
+ */
 export function renderBoth(usage, { now = new Date(), stale = false } = {}) {
   const long = longWindow(usage);
   return svg(
-    `${row(4, "5H", usage.fiveHour, now, stale)}
-  <line x1="12" y1="72" x2="132" y2="72" stroke="${C.track}" stroke-width="1"/>
-  ${row(76, long.label, long.window, now, stale)}`,
+    `${row(5, "5H", usage.fiveHour, now, stale)}
+  <line x1="12" y1="69.5" x2="132" y2="69.5" stroke="${C.track}" stroke-width="1"/>
+  ${row(71, long.label, long.window, now, stale)}`,
     stale,
   );
 }
