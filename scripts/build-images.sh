@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Renders the plugin's PNG icons (and a preview sheet) with headless Chrome.
-# Usage: scripts/build-images.sh [preview-output.png]
+# Usage: scripts/build-images.sh [all-states-preview.png]
 set -euo pipefail
 cd "${0:A:h}/.."
 chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -20,6 +20,13 @@ for f in "$work"/*.svg; do
   shot "$f" "$size" "$size" "com.khromov.kimi-usage.sdPlugin/imgs/$name.png"
 done
 echo "icons: $(ls com.khromov.kimi-usage.sdPlugin/imgs | tr '\n' ' ')"
+
+# README screenshots, at 2x
+"$chrome" --headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=2 \
+  --default-background-color=00000000 --window-size=696,212 --screenshot=docs/keys.png "file://$work/keys.html" >/dev/null 2>&1
+"$chrome" --headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=2 \
+  --window-size=380,322 --screenshot=docs/settings.png "file://$work/settings.html" >/dev/null 2>&1
+echo "screenshots: docs/keys.png docs/settings.png"
 
 if [[ -n "${1:-}" ]]; then
   shot "$work/preview.html" 720 560 "$1"

@@ -1,7 +1,7 @@
 // node scripts/render.mjs <outdir>
 // Writes the icon SVGs and a preview.html of every key state; scripts/build-images.sh
 // turns them into the PNGs Stream Deck needs.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as kimi from "../com.khromov.kimi-usage.sdPlugin/bin/kimi.js";
 
@@ -66,3 +66,25 @@ writeFileSync(join(out, "preview.html"), `<!doctype html><html><body style="marg
 ${tiles.map(([label, svg]) => `<div><img width="144" height="144" style="border-radius:14px;display:block" src="${kimi.toDataUrl(svg)}"><div style="margin-top:4px">${label}</div></div>`).join("\n")}
 </body></html>`);
 console.log(`wrote ${Object.keys(files).length} icons and preview.html to ${out}`);
+
+// README screenshots: a row of keys, and the settings panel with sample data.
+const plan = (r5, m5, rLong, mLong, long = "limit_7d") => kimi.parseUsage({
+  usages: { limit_5h: { used_ratio: r5, reset_time: at(m5) }, [long]: { used_ratio: rLong, reset_time: at(mLong) } },
+});
+const shots = [
+  ["5-hour + weekly", kimi.renderBoth(plan(0.27, 137, 0.6, 6 * 1440 + 130), { now })],
+  ["5-hour + monthly", kimi.renderBoth(plan(0.17, 284, 0.01, 31 * 1440 + 20, "limit_month_total"), { now })],
+  ["running low", kimi.renderSingle(plan(0.82, 44, 0.3, 3 * 1440), "5h", { now })],
+  ["used up", kimi.renderBoth(plan(1, 12, 0.93, 2 * 1440 + 300), { now })],
+];
+writeFileSync(join(out, "keys.html"), `<!doctype html><html><body style="margin:0;background:transparent">
+<div style="display:inline-flex;gap:22px;padding:22px 22px 14px;background:#0b0b0c;border-radius:22px;font:600 13px -apple-system,Helvetica,sans-serif;color:#8e8e93">
+${shots.map(([label, svg]) => `<div style="text-align:center"><img width="144" height="144" style="display:block;border-radius:16px;box-shadow:0 0 0 2px #26262a" src="${kimi.toDataUrl(svg)}"><div style="margin-top:8px">${label}</div></div>`).join("\n")}
+</div></body></html>`);
+
+const panel = readFileSync(new URL("../com.khromov.kimi-usage.sdPlugin/ui/settings.html", import.meta.url), "utf8").replace("</head>", `<style>html{background:#2d2d2d}body{width:356px;padding:12px 12px 12px 0}</style></head>`).replace("</body>", `<script>
+  globals = { source: "kimi-code", region: "auto", refreshMinutes: 2 }; globalsLoaded = true;
+  settings = { window: "both" }; fill();
+  showStatus({ tone: "ok", text: "5h: 73% left, resets in 2h 17m\\nWeekly: 40% left, resets in 6d 2h", via: "Kimi Code login · Global (api.kimi.ai)", updated: "14:05" });
+</script></body>`);
+writeFileSync(join(out, "settings.html"), panel);
