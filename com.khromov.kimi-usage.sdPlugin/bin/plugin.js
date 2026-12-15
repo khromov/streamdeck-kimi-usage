@@ -32,6 +32,7 @@ function log(...parts) {
 
 const piLogin = createPiLogin({ log: (message) => log("pi login:", message) });
 let lastForcedRefreshAt = 0;
+let loggedExpiry = 0;
 
 // Stream Deck starts us with: -port N -pluginUUID X -registerEvent Y -info {...}
 const args = {};
@@ -208,6 +209,11 @@ async function viaPiLogin() {
   const headers = piLogin.deviceHeaders();
   const check = (token) => kimi.fetchUsage({ apiKey: token, region, lastGood: cache.region, headers });
   const token = await piLogin.getToken();
+  const expiry = piLogin.candidates().find((c) => c.access === token)?.expiresMs ?? 0;
+  if (expiry !== loggedExpiry) {
+    loggedExpiry = expiry;
+    log(`using pi's Kimi login; token valid until ${new Date(expiry).toLocaleString()}`);
+  }
   try {
     return { ...(await check(token)), source: "pi login" };
   } catch (error) {
