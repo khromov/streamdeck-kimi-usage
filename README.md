@@ -15,29 +15,36 @@ that instead).
 
 ## Setup
 
-Drag **Kimi Usage** onto a key. That's it if you use pi with
-[pi-provider-kimi-code](https://github.com/Leechael/pi-provider-kimi-code)
-and have run `/login kimi-coding`: the plugin borrows that login, and the
-region follows pi's (`~/.pi/providers/kimi-coding/config.json`).
+Drag **Kimi Usage** onto a key and pick where its login comes from (**Login**):
 
-Otherwise paste a Kimi Code API key (Kimi Code Console → API Keys) into
-**API key**. Region **Auto-detect** then tries kimi.ai (global) first, then
-kimi.com (mainland China); a key only works on the side it was created on.
+- **Kimi Code CLI** — the official CLI's login (`kimi login`). Region follows that login.
+- **pi** — pi's Kimi login ([pi-provider-kimi-code](https://github.com/Leechael/pi-provider-kimi-code),
+  `/login kimi-coding`). Region follows `~/.pi/providers/kimi-coding/config.json`.
+- **API key** — a Kimi Code API key (Kimi Code Console → API Keys). **Region** applies only here:
+  Auto-detect tries kimi.ai (global) first, then kimi.com (mainland China).
+
 Settings are shared by every Kimi key.
 
-### Sharing pi's login
+### Borrowed logins
 
-Kimi rotates refresh tokens, so the plugin behaves like one more pi process
-(`bin/pi-login.js`, mirroring pi-provider-kimi-code):
+Kimi rotates refresh tokens, so the plugin behaves like one more process of the
+program that owns the login (`bin/login.js`, checked against pi-provider-kimi-code
+and kimi-code 2.10):
 
-- It uses whichever stored access token is still valid, from `~/.pi/agent/auth.json`
-  or the shared `~/.kimi-code/credentials/kimi-code.json`. No lock, no writes.
-- Only when all of them have expired does it take pi's locks (`auth.json.lock`,
-  then `~/.kimi-code/oauth/kimi-code.lock`, proper-lockfile style), re-read, refresh
-  once, and write the new pair to both files, leaving every other entry in
-  `auth.json` as it was.
-- If Kimi refuses the login, the key says so ("Login expired" means run
-  `/login kimi-coding` in pi); it never retries in a loop.
+- It uses a stored access token that is still valid. No lock, no writes.
+- Only when all of them have expired does it take the owner's locks (pi's
+  `auth.json.lock`, then `~/.kimi-code/oauth/<name>.lock`; proper-lockfile's
+  mkdir/mtime scheme, including its "lock taken over" check), re-read, refresh once,
+  and write the new pair to every store that held the old one. Other entries in
+  `auth.json` are left alone; pi's file is only written while holding pi's lock.
+- If a save fails, the pair stays in memory and is saved on the next check, unless
+  that store has moved on to a newer login.
+- A refresh token a login server refused is never sent to it again; the key then
+  says "Login expired" (`/login kimi-coding` in pi, or `kimi login`).
+- Quitting Stream Deck mid-refresh waits for the new pair to be saved.
+
+Paths are the defaults (`~/.pi/agent`, `~/.kimi-code`): Stream Deck does not see
+`PI_CODING_AGENT_DIR` / `KIMI_CODE_HOME` set in a shell profile.
 
 ## How it works
 

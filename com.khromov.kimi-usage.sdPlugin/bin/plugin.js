@@ -12,7 +12,7 @@ import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as kimi from "./kimi.js";
-import { createLogin, SOURCE_NAMES } from "./login.js";
+import { createLogin, releaseAllLocks, SOURCE_NAMES } from "./login.js";
 
 const LOG_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "logs");
 const LOG_FILE = join(LOG_DIR, "kimi-usage.log");
@@ -73,8 +73,8 @@ function normalizeGlobals(raw = {}) {
   return { source, apiKey, region, refreshMinutes };
 }
 
-/** Everything that decides whose quota is shown; a change drops cached numbers. */
-const authKey = (g = globals) => `${g.source}\n${g.source === "apikey" ? g.apiKey : ""}\n${g.region}`;
+/** Everything that decides whose quota is shown; a change drops cached numbers. Region only applies to API keys. */
+const authKey = (g = globals) => (g.source === "apikey" ? `apikey\n${g.apiKey}\n${g.region}` : g.source);
 
 const intervalMs = () => globals.refreshMinutes * 60_000;
 
@@ -85,10 +85,25 @@ ws.addEventListener("open", () => {
   send({ event: "getGlobalSettings", context: args.pluginUUID });
   log("connected to Stream Deck");
 });
-ws.addEventListener("close", () => {
-  log("Stream Deck closed the socket; exiting");
+ws.addEventListener("close", () => shutdown("Stream Deck closed the socket"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("exit", releaseAllLocks);
+
+let shuttingDown = false;
+async function shutdown(why) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  stopTicking();
+  // A login refresh in flight has already rotated the old tokens on Kimi's side:
+  // let it save the new pair before exiting, or pi / the Kimi Code CLI lose their login.
+  if (inFlight) {
+    log(`${why}; letting the check in flight finish`);
+    await Promise.race([inFlight.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 20_000))]);
+  }
+  log(`${why}; exiting`);
   process.exit(0);
-});
+}
 ws.addEventListener("message", (event) => {
   let message;
   try {
@@ -146,7 +161,8 @@ async function handle(m) {
       if (m.payload?.cmd === "reloadGlobals") send({ event: "getGlobalSettings", context: args.pluginUUID });
       break;
     case "systemDidWakeUp":
-      if (keys.size > 0) refresh("wake");
+      // Give Wi-Fi a moment: a login refresh whose reply is lost on a flaky link rotates the tokens away.
+      if (keys.size > 0) setTimeout(() => refresh("wake"), 10_000);
       break;
   }
 }
@@ -157,11 +173,12 @@ function isDue(now = Date.now()) {
   if (!cache.attemptAt) return true;
   const wait = cache.error ? Math.min(ERROR_RETRY_MS, intervalMs()) : intervalMs();
   if (now - cache.attemptAt >= wait) return true;
-  // A window just reset: fetch now rather than show 0% left until the next poll.
+  // A window just reset: check once right away rather than show 0% left until the next poll.
+  // (Compared with the last attempt, not the last success, so failures fall back to the backoff above.)
   const { usage } = cache;
   if (!usage) return false;
   return [usage.fiveHour, usage.weekly, usage.monthly].some(
-    (w) => w?.resetAt && w.resetAt.getTime() <= now && w.resetAt.getTime() > cache.fetchedAt,
+    (w) => w?.resetAt && w.resetAt.getTime() <= now && w.resetAt.getTime() > cache.attemptAt,
   );
 }
 
@@ -179,7 +196,7 @@ function stopTicking() {
 }
 
 function refresh(reason) {
-  if (!globalsLoaded) return Promise.resolve();
+  if (!globalsLoaded || shuttingDown) return Promise.resolve();
   if (inFlight) return inFlight;
   const auth = authKey();
   inFlight = (async () => {
@@ -213,12 +230,16 @@ async function viaApiKey() {
 }
 
 async function viaLogin(login) {
-  // A login only works on the side it was made on (pi and Kimi Code both record which).
-  const region = globals.region !== "auto" ? globals.region : login.region() ?? "auto";
+  // A login only works on the side it was made on, and pi and the Kimi Code CLI both
+  // record which. The Region setting is for API keys only: overriding it here would
+  // send a token to the side that never issued it.
+  const region = login.region() ?? "auto";
   const headers = login.deviceHeaders();
   const name = SOURCE_NAMES[login.source];
   const check = (token) => kimi.fetchUsage({ apiKey: token, region, lastGood: cache.region, headers });
+  const refreshesBefore = login.refreshCount();
   const token = await login.getToken();
+  const justMinted = login.refreshCount() !== refreshesBefore;
   const expiry = login.candidates().find((c) => c.access === token)?.expiresMs ?? 0;
   if (expiry !== loggedExpiry[login.source]) {
     loggedExpiry[login.source] = expiry;
@@ -227,10 +248,11 @@ async function viaLogin(login) {
   try {
     return { ...(await check(token)), source: name };
   } catch (error) {
-    // Refused although not expired: Kimi revoked it early. Refresh once, but
-    // never more than every 30 minutes, so a refusal for some other reason
-    // cannot make the plugin rotate the tokens on every poll.
-    if (!(error instanceof kimi.KimiError && error.kind === "auth")) throw error;
+    // 401 although not expired: Kimi revoked it early. Refresh once, but never
+    // for a token minted a moment ago, never on 403 (a permission problem, not a
+    // stale token), and never more than every 30 minutes, so a refusal for some
+    // other reason cannot make the plugin rotate the tokens on every poll.
+    if (!(error instanceof kimi.KimiError && error.kind === "auth" && error.status === 401) || justMinted) throw error;
     if (Date.now() - lastForcedRefreshAt[login.source] < FORCED_REFRESH_GAP_MS) throw error;
     lastForcedRefreshAt[login.source] = Date.now();
     log(`usage check refused the token from ${name}; refreshing the login once`);

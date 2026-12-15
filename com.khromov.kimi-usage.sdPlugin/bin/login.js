@@ -10,7 +10,7 @@
 //   source "pi": pi-provider-kimi-code (`/login kimi-coding` in pi)
 //     tokens ~/.pi/agent/auth.json ["kimi-coding"] and the shared ~/.kimi-code/credentials/kimi-code.json
 //     locks  ~/.pi/agent/auth.json.lock, then ~/.kimi-code/oauth/kimi-code.lock
-//     region ~/.pi/providers/kimi-coding/config.json
+//     region ~/.pi/providers/kimi-coding/config.json (pi's default: kimi.com)
 //
 // Kimi rotates refresh tokens: whoever refreshes must hand the new pair to
 // everyone else, or the others are logged out. So the plugin acts like one
@@ -20,11 +20,13 @@
 //   * Only when every stored token has expired: take the owner's locks (same
 //     files, same order, same proper-lockfile mkdir/mtime scheme), re-read,
 //     and if still expired refresh once and write the new pair back to every
-//     store that held the old one.
-//   * A refresh token Kimi refused is never sent again; the key asks you to log in.
+//     store that held the old one. pi's auth.json is only ever written while
+//     holding pi's lock.
+//   * If a save fails, the new pair is kept in memory and saved on the next poll.
+//   * A refresh token a login server refused is never sent to it again.
 
-import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { basename, dirname, join } from "node:path";
 import { KimiError, USER_AGENT } from "./kimi.js";
@@ -59,20 +61,32 @@ export function defaultPaths(home = os.homedir(), env = process.env) {
   };
 }
 
+const regionOfHost = (host) => (host === OAUTH_HOSTS.global ? "global" : host === OAUTH_HOSTS.cn ? "cn" : null);
+
 /**
- * The Kimi Code CLI's current login: { name, region } from config.toml's
- * [providers."managed:kimi-code".oauth] section, or null if it has none.
+ * The Kimi Code CLI's current login, from config.toml's
+ * [providers."managed:kimi-code".oauth] section: { name, region, oauthHost },
+ * or null if there is no such section.
  */
 export function readKimiCodeConfig(text) {
-  const section = /^\[providers\."managed:kimi-code"\.oauth\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(text ?? "")?.[1];
-  if (!section) return null;
-  const value = (field) => new RegExp(`^\\s*${field}\\s*=\\s*"([^"]*)"`, "m").exec(section)?.[1];
+  text ??= "";
+  const header = /^[ \t]*\[[ \t]*providers[ \t]*\.[ \t]*(["'])managed:kimi-code\1[ \t]*\.[ \t]*oauth[ \t]*\][ \t]*(?:#.*)?$/m.exec(text);
+  if (!header) return null;
+  const rest = text.slice(header.index + header[0].length);
+  const end = rest.search(/^[ \t]*\[/m);
+  const section = end === -1 ? rest : rest.slice(0, end);
+  const value = (field) => {
+    const m = new RegExp(`^[ \\t]*${field}[ \\t]*=[ \\t]*(?:"([^"]*)"|'([^']*)')`, "m").exec(section);
+    return m ? (m[1] ?? m[2]) : undefined;
+  };
   const key = value("key");
-  const host = (value("oauth_host") ?? OAUTH_HOSTS.cn).replace(/\/+$/, "");
-  const region = host === OAUTH_HOSTS.global ? "global" : host === OAUTH_HOSTS.cn ? "cn" : null;
   // The CLI's resolveKimiTokenStorageName: "oauth/<name>" -> "<name>".
   const name = !key || key === "oauth/kimi-code" ? "kimi-code" : key.startsWith("oauth/") ? key.slice(6) : key;
-  return /^[A-Za-z0-9._-]+$/.test(name) && !name.startsWith(".") ? { name, region } : null;
+  if (!/^[A-Za-z0-9._-]+$/.test(name) || name.startsWith(".")) return null;
+  // The CLI leaves oauth_host out only for the default kimi.com login.
+  const raw = value("oauth_host")?.trim().replace(/\/+$/, "");
+  const oauthHost = raw ? (/^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(raw) ? raw : null) : name === "kimi-code" ? OAUTH_HOSTS.cn : null;
+  return { name, region: regionOfHost(oauthHost), oauthHost };
 }
 
 const tokenFile = (paths, name) => join(paths.kimiCodeHome, "credentials", `${name}.json`);
@@ -80,7 +94,11 @@ const lockTarget = (paths, name) => join(paths.kimiCodeHome, "oauth", name);
 
 export function createLogin({ source, paths = defaultPaths(), fetchImpl = fetch, log = () => {}, lockTimeoutMs = 30_000 }) {
   if (!(source in SOURCE_NAMES)) throw new Error(`unknown login source ${source}`);
+  /** `${host}\n${refreshToken}` pairs a login server refused. */
   const refused = new Set();
+  /** A refreshed pair some store could not save yet: { token, expiresMs, usedRefresh, pending: Set<store> }. */
+  let unsaved = null;
+  let refreshes = 0;
 
   const readJson = (path) => {
     try {
@@ -90,41 +108,42 @@ export function createLogin({ source, paths = defaultPaths(), fetchImpl = fetch,
     }
   };
 
-  /** "global" | "cn" | null (unknown: try both). */
-  function region() {
+  /** Which login, on which side: { name, region, hosts }. */
+  function target() {
     if (source === "pi") {
       const value = readJson(paths.piKimiConfig)?.region;
-      return value === "global" ? "global" : value === "mainland-cn" ? "cn" : null;
+      const region = value === "global" ? "global" : value === "mainland-cn" ? "cn" : null;
+      // pi defaults to kimi.com; kimi.ai is tried second in case pi's region came from its environment.
+      return { name: "kimi-code", region, hosts: region ? [OAUTH_HOSTS[region]] : [OAUTH_HOSTS.cn, OAUTH_HOSTS.global] };
     }
-    return kimiCodeLogin().region;
-  }
-
-  /** Which CLI login to use: config.toml once logged in, else the installer's region marker. */
-  function kimiCodeLogin() {
     let config = null;
     try {
       config = readKimiCodeConfig(readFileSync(paths.kimiCodeConfig, "utf8"));
     } catch {}
-    if (config) return config;
+    if (config) {
+      const hosts = config.oauthHost ? [config.oauthHost] : [OAUTH_HOSTS.cn, OAUTH_HOSTS.global];
+      return { name: config.name, region: config.region, hosts };
+    }
     let marker = "";
     try {
       marker = readFileSync(paths.kimiCodeRegion, "utf8").trim();
     } catch {}
-    const r = marker === "global" ? "global" : marker === "mainland-cn" ? "cn" : null;
-    return { name: kimiCodeTokenName(r ?? "cn"), region: r };
+    const region = marker === "global" ? "global" : "cn"; // the CLI's default is kimi.com
+    return { name: kimiCodeTokenName(region), region, hosts: [OAUTH_HOSTS[region]] };
   }
 
-  // ---- stores: where this source keeps tokens
+  // ---- stores: where tokens live
 
   function fileStore(name) {
     const path = tokenFile(paths, name);
     return {
       label: `kimi-code:${name}`,
-      read() {
+      state() {
         const t = readJson(path);
+        if (!t) return { kind: "missing" };
         // The CLI leaves an empty token (a "tombstone") when a login was revoked.
-        if (!t?.access_token) return null;
-        return { access: t.access_token, refresh: t.refresh_token, expiresMs: (Number(t.expires_at) || 0) * 1000 };
+        if (!t.access_token) return { kind: "revoked" };
+        return { kind: "valid", access: t.access_token, refresh: t.refresh_token, expiresMs: (Number(t.expires_at) || 0) * 1000 };
       },
       write(token, expiresMs) {
         const prior = readJson(path) ?? {};
@@ -142,10 +161,12 @@ export function createLogin({ source, paths = defaultPaths(), fetchImpl = fetch,
 
   const piStore = {
     label: "pi",
-    read() {
-      const e = readJson(paths.piAuth)?.[PI_PROVIDER_ID];
-      if (e?.type !== "oauth" || !e.access) return null;
-      return { access: e.access, refresh: e.refresh, expiresMs: Number(e.expires) || 0 };
+    state() {
+      const auth = readJson(paths.piAuth);
+      const e = auth?.[PI_PROVIDER_ID];
+      if (e?.type !== "oauth") return { kind: "missing" };
+      if (!e.access) return { kind: "revoked" };
+      return { kind: "valid", access: e.access, refresh: e.refresh, expiresMs: Number(e.expires) || 0 };
     },
     write(token, expiresMs) {
       const auth = readJson(paths.piAuth);
@@ -155,44 +176,44 @@ export function createLogin({ source, paths = defaultPaths(), fetchImpl = fetch,
     },
   };
 
-  /** Stores and locks for the current region. Lock order is always pi's auth.json, then the kimi-code lock. */
   function layout() {
-    const name = source === "pi" ? "kimi-code" : kimiCodeLogin().name;
-    const file = fileStore(name);
-    const piReachable = existsSync(paths.piAuth);
+    const t = target();
+    const file = fileStore(t.name);
     return {
+      ...t,
+      file,
       // pi reads both; the Kimi Code CLI only its own file.
       readFrom: source === "pi" ? [piStore, file] : [file],
-      // pi-provider writes both on every refresh. For the CLI's file, pi's copy is
-      // only updated when it held the very refresh token being rotated (a shared login).
-      writeTo: (usedRefresh) =>
-        source === "pi" ? [piStore, file] : [file, ...(piStore.read()?.refresh === usedRefresh ? [piStore] : [])],
-      locks: [
-        ...(piReachable && (source === "pi" || name === "kimi-code") ? [[paths.piAuth, 30_000]] : []),
-        [lockTarget(paths, name), 5_000],
-      ],
-      name,
+      // Lock order is always pi's auth.json, then the kimi-code lock. pi's lock is taken
+      // whenever auth.json exists, because its file may be written (see save()).
+      locks: [...(existsSync(paths.piAuth) ? [[paths.piAuth, 30_000]] : []), [lockTarget(paths, t.name), 5_000]],
     };
   }
 
-  /** Every stored login for this source, newest first. */
-  function candidates() {
-    return layout().readFrom.map((s) => s.read()).filter(Boolean).sort((a, b) => b.expiresMs - a.expiresMs);
+  /** Every usable stored login (plus an unsaved refreshed one), newest first. */
+  function candidates(lay = layout()) {
+    const list = lay.readFrom.map((s) => s.state()).filter((s) => s.kind === "valid");
+    if (unsaved) list.push({ access: unsaved.token.access_token, refresh: unsaved.token.refresh_token, expiresMs: unsaved.expiresMs });
+    return list.sort((a, b) => b.expiresMs - a.expiresMs);
   }
 
-  const usable = (list, rejected, now = Date.now()) =>
-    list.find((c) => c.access !== rejected && c.expiresMs > now + FRESH_MARGIN_MS);
-
   /**
-   * A valid access token. `rejected` is a token the API just refused (revoked
-   * early): it will not be handed out again, which forces a refresh.
+   * A token to use now. After the API refused `rejected`, only a token minted
+   * later (by pi or the CLI meanwhile) is acceptable; anything else means refresh.
    */
+  function usable(list, rejected, now = Date.now()) {
+    const floor = rejected ? list.find((c) => c.access === rejected)?.expiresMs ?? 0 : 0;
+    return list.find((c) => c.access !== rejected && c.expiresMs > now + FRESH_MARGIN_MS && c.expiresMs > floor);
+  }
+
   async function getToken({ rejected } = {}) {
-    const list = candidates();
+    if (unsaved) await saveLater().catch((error) => log(`could not save the refreshed login yet: ${error.message}`));
+    const lay = layout();
+    const list = candidates(lay);
     if (list.length === 0) throw new KimiError("nologin", `no ${SOURCE_NAMES[source]} found`);
     const ready = usable(list, rejected);
     if (ready) return ready.access;
-    if (list.every((c) => !c.refresh || refused.has(c.refresh))) throw expired();
+    if (!list.some((c) => c.refresh && lay.hosts.some((h) => !refused.has(`${h}\n${c.refresh}`)))) throw expired();
     return refreshUnderLocks(rejected);
   }
 
@@ -201,56 +222,96 @@ export function createLogin({ source, paths = defaultPaths(), fetchImpl = fetch,
       ? "pi's Kimi login has expired; sign in again in pi with /login kimi-coding"
       : "the Kimi Code login has expired; sign in again with: kimi login");
 
-  async function refreshUnderLocks(rejected) {
-    const { locks, readFrom, writeTo } = layout();
+  async function withLocks(lay, run) {
     const held = [];
     try {
-      for (const [file, stale] of locks) {
+      for (const [file, stale] of lay.locks) {
         mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
         if (!existsSync(file)) writeFileSync(file, "", { flag: "a" });
-        held.push(await lock(file, stale, lockTimeoutMs));
+        held.push({ file, release: await lock(file, stale, lockTimeoutMs) });
       }
+      return await run(held.some((h) => h.file === paths.piAuth));
+    } finally {
+      for (const { release } of held.reverse()) release();
+    }
+  }
 
+  function refreshUnderLocks(rejected) {
+    const lay = layout();
+    return withLocks(lay, async (piLocked) => {
       // Someone may have refreshed while we waited for the locks.
-      const list = readFrom.map((s) => s.read()).filter(Boolean).sort((a, b) => b.expiresMs - a.expiresMs);
+      const list = candidates(lay);
       const ready = usable(list, rejected);
       if (ready) return ready.access;
 
-      const r = region();
-      const hosts = r ? [OAUTH_HOSTS[r]] : [OAUTH_HOSTS.global, OAUTH_HOSTS.cn];
-      const refreshTokens = [...new Set(list.map((c) => c.refresh).filter((t) => t && !refused.has(t)))];
-      for (const refreshToken of refreshTokens) {
-        let refusals = 0;
-        for (const host of hosts) {
+      let networkError = null;
+      const down = new Set();
+      for (const refreshToken of [...new Set(list.map((c) => c.refresh).filter(Boolean))]) {
+        for (const host of lay.hosts) {
+          if (down.has(host) || refused.has(`${host}\n${refreshToken}`)) continue;
           let token;
           try {
             token = await postRefresh(host, refreshToken);
           } catch (error) {
-            // Refused: rotated away already, or minted on the other side. Try the next.
             if (error instanceof KimiError && error.kind === "auth") {
+              // Rotated away already, or minted on the other side. Never send it there again.
+              refused.add(`${host}\n${refreshToken}`);
               log(`refresh refused by ${host}: ${error.message}`);
-              refusals++;
-              continue;
+            } else {
+              networkError ??= error;
+              down.add(host); // don't hammer a host that is unreachable this round
+              log(`refresh failed at ${host}: ${error.message}`);
             }
-            throw error; // network trouble: stop, retry on the next poll
+            continue;
           }
-          const expiresMs = Date.now() + token.expires_in * 1000;
-          for (const store of writeTo(refreshToken)) {
-            try {
-              store.write(token, expiresMs);
-            } catch (error) {
-              log(`could not save the refreshed login to ${store.label}: ${error.message}`);
-            }
-          }
+          refreshes++;
+          save(lay, token, refreshToken, piLocked);
           log(`refreshed ${SOURCE_NAMES[source]} via ${host}; new token valid for ${Math.round(token.expires_in / 60)} min`);
           return token.access_token;
         }
-        if (refusals === hosts.length) refused.add(refreshToken);
       }
-      throw expired();
-    } finally {
-      for (const release of held.reverse()) release();
+      // A peer whose lock we lost may have refreshed in the meantime.
+      const late = usable(candidates(lay), rejected);
+      if (late) return late.access;
+      throw networkError ?? expired();
+    });
+  }
+
+  /** Hand the new pair to every store that held the old one; keep it in memory for any that failed. */
+  function save(lay, token, usedRefresh, piLocked) {
+    const expiresMs = Date.now() + token.expires_in * 1000;
+    const stores =
+      source === "pi"
+        ? [...(piLocked ? [piStore] : []), lay.file] // pi's extension writes both on every refresh
+        : [lay.file, ...(piLocked && piStore.state().refresh === usedRefresh ? [piStore] : [])]; // pi shared this login
+    const pending = new Set();
+    for (const store of stores) {
+      try {
+        store.write(token, expiresMs);
+      } catch (error) {
+        pending.add(store);
+        log(`could not save the refreshed login to ${store.label} (will retry): ${error.message}`);
+      }
     }
+    unsaved = pending.size ? { token, expiresMs, usedRefresh, pending } : null;
+  }
+
+  /** Retry saves that failed. A store that has moved on to another login meanwhile is left alone. */
+  function saveLater() {
+    return withLocks(layout(), async (piLocked) => {
+      for (const store of [...unsaved.pending]) {
+        if (store === piStore && !piLocked) continue;
+        const now = store.state();
+        if (now.kind === "valid" && now.refresh !== unsaved.usedRefresh && now.refresh !== unsaved.token.refresh_token) {
+          unsaved.pending.delete(store); // a newer login replaced it: keep that one
+          continue;
+        }
+        store.write(unsaved.token, unsaved.expiresMs);
+        unsaved.pending.delete(store);
+        log(`saved the refreshed login to ${store.label}`);
+      }
+      if (unsaved.pending.size === 0) unsaved = null;
+    });
   }
 
   async function postRefresh(host, refreshToken) {
@@ -260,7 +321,8 @@ export function createLogin({ source, paths = defaultPaths(), fetchImpl = fetch,
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded", ...deviceHeaders() },
         body: new URLSearchParams({ client_id: CLIENT_ID, grant_type: "refresh_token", refresh_token: refreshToken }),
-        signal: AbortSignal.timeout(15_000),
+        // Generous: giving up on a refresh Kimi already carried out loses the rotated pair.
+        signal: AbortSignal.timeout(30_000),
       });
     } catch (error) {
       throw new KimiError("network", `${host}: ${error?.name === "TimeoutError" ? "timeout" : error?.cause?.code || error?.message}`);
@@ -271,7 +333,9 @@ export function createLogin({ source, paths = defaultPaths(), fetchImpl = fetch,
       body = JSON.parse(text);
     } catch {}
     if (!res.ok) {
-      const code = typeof body?.error === "string" ? body.error : body?.error?.type ?? "";
+      // The shapes the CLI's extractApiErrorCode understands.
+      const code = [typeof body?.error === "string" ? body.error : undefined, body?.error?.code, body?.error?.type, body?.code]
+        .find((v) => typeof v === "string" && v) ?? "";
       const message = `${host}: HTTP ${res.status}${code ? ` (${code})` : ""}`;
       if (res.status === 401 || res.status === 403 || code === "invalid_grant") throw new KimiError("auth", message, res.status);
       throw new KimiError(res.status === 429 ? "rate" : "http", message, res.status);
@@ -286,32 +350,60 @@ export function createLogin({ source, paths = defaultPaths(), fetchImpl = fetch,
       "User-Agent": USER_AGENT,
       "X-Msh-Device-Name": ascii(os.hostname()),
       "X-Msh-Device-Model": ascii(macModel()),
-      "X-Msh-Os-Version": os.release(),
+      "X-Msh-Os-Version": ascii(os.release()),
     };
     try {
-      const id = readFileSync(paths.deviceId, "utf8").trim();
+      const id = ascii(readFileSync(paths.deviceId, "utf8"), "");
       if (id) headers["X-Msh-Device-Id"] = id;
     } catch {}
     return headers;
   }
 
-  return { source, region, getToken, deviceHeaders, candidates, tokenName: () => layout().name };
+  return {
+    source,
+    region: () => target().region,
+    getToken,
+    deviceHeaders,
+    candidates: () => candidates(),
+    tokenName: () => target().name,
+    /** Counts successful refreshes, so callers can tell a just-minted token from a stored one. */
+    refreshCount: () => refreshes,
+  };
 }
 
 // ---------------------------------------------------------------- helpers
 
 function writeAtomic(path, text) {
+  // Write through a symlinked auth.json instead of replacing the link with a copy.
+  try {
+    path = realpathSync(path);
+  } catch {}
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.tmp`);
-  writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, path);
+  const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (error) {
+    try {
+      unlinkSync(tmp); // never leave a copy of the tokens behind
+    } catch {}
+    throw error;
+  }
+}
+
+const heldLocks = new Set();
+
+/** Release every lock this process holds (used on exit). */
+export function releaseAllLocks() {
+  for (const release of [...heldLocks]) release();
 }
 
 /**
  * proper-lockfile-compatible lock: the lock is the directory `<file>.lock`;
  * the holder keeps its mtime fresh; one older than `staleMs` was abandoned.
- * Resolves to a release function.
+ * Like proper-lockfile, a lock whose mtime is no longer ours was taken over:
+ * it is then neither touched nor removed. Resolves to a release function.
  */
 export async function lock(file, staleMs, timeoutMs) {
   const dir = `${file}.lock`;
@@ -335,18 +427,41 @@ export async function lock(file, staleMs, timeoutMs) {
     if (Date.now() > deadline) throw new KimiError("busy", `${basename(file)} is locked by another process`);
     await new Promise((resolve) => setTimeout(resolve, 200 + Math.random() * 300));
   }
+  let ours = statSync(dir).mtimeMs;
+  let compromised = false;
+  const stillOurs = () => {
+    try {
+      return statSync(dir).mtimeMs === ours;
+    } catch {
+      return false;
+    }
+  };
   const keepFresh = setInterval(() => {
+    if (!stillOurs()) {
+      compromised = true;
+      clearInterval(keepFresh);
+      return;
+    }
     try {
       const now = new Date();
       utimesSync(dir, now, now);
-    } catch {}
+      ours = statSync(dir).mtimeMs;
+    } catch {
+      compromised = true;
+      clearInterval(keepFresh);
+    }
   }, 1000);
-  return () => {
+  const release = () => {
     clearInterval(keepFresh);
-    try {
-      rmdirSync(dir);
-    } catch {}
+    heldLocks.delete(release);
+    if (!compromised && stillOurs()) {
+      try {
+        rmdirSync(dir);
+      } catch {}
+    }
   };
+  heldLocks.add(release);
+  return release;
 }
 
 let MAC_MODEL;
@@ -360,6 +475,6 @@ function macModel() {
   return (MAC_MODEL = `macOS ${version} ${os.machine?.() || process.arch}`);
 }
 
-function ascii(value) {
-  return String(value).replace(/[^\x20-\x7E]/g, "").trim() || "unknown";
+function ascii(value, fallback = "unknown") {
+  return String(value).replace(/[^\x20-\x7E]/g, "").trim() || fallback;
 }

@@ -160,3 +160,23 @@ test("renders well-formed SVG for every state", () => {
   assert.match(kimi.renderBoth(u, { now: NOW }), />73%</);
   assert.match(kimi.renderBoth(u, { now: NOW }), />2h 17m</);
 });
+
+test("reset_time 0 means unknown, not 'resets now'", () => {
+  const u = kimi.parseUsage({ usages: { limit_5h: { used_ratio: 0.2, reset_time: 0 }, limit_7d: { used_ratio: 0.1, reset_time: "0" } } });
+  assert.equal(u.fiveHour.resetAt, null);
+  assert.equal(u.weekly.resetAt, null);
+});
+
+test("an API key with characters a header cannot carry is a bad key, not 'offline', and is never sent", async () => {
+  let sent = 0;
+  const fetchImpl = async () => { sent++; return new Response("{}"); };
+  for (const key of ["sk-abc…", "sk abc", "sk-abc\n"]) {
+    await assert.rejects(kimi.fetchUsage({ apiKey: key, fetchImpl }), { kind: "auth" });
+  }
+  assert.equal(sent, 0);
+});
+
+test("a fetch error never carries the key into the log or panel", async () => {
+  const fetchImpl = async (url, init) => { throw new TypeError(`Headers.append: "${init.headers.Authorization}" is an invalid header value.`); };
+  await assert.rejects(kimi.fetchUsage({ apiKey: "sk-secret-123", region: "global", fetchImpl }), (e) => !e.message.includes("sk-secret-123"));
+});

@@ -28,6 +28,8 @@ export function regionsToTry(region, lastGood) {
  * Resolves to { region, usage }.
  */
 export async function fetchUsage({ apiKey, region = "auto", lastGood, headers = {}, timeoutMs = 15000, fetchImpl = fetch }) {
+  // A pasted key with a stray "…" or space would make fetch throw before sending anything.
+  if (!/^[\x21-\x7e]+$/.test(apiKey ?? "")) throw new KimiError("auth", "the key contains characters an API key cannot have");
   let lastError;
   for (const r of regionsToTry(region, lastGood)) {
     try {
@@ -55,7 +57,8 @@ async function fetchOnce(host, apiKey, extraHeaders, timeoutMs, fetchImpl) {
     });
   } catch (error) {
     const reason = error?.name === "TimeoutError" ? "timeout" : error?.cause?.code || error?.message || String(error);
-    throw new KimiError("network", `${host}: ${reason}`);
+    // Error text ends up in the log and the settings panel: never let it carry the key.
+    throw new KimiError("network", `${host}: ${String(reason).split(apiKey).join("<key>")}`);
   }
   const text = await res.text().catch(() => "");
   if (!res.ok) {
@@ -164,6 +167,7 @@ function parseDate(value) {
   let date;
   if (typeof value === "number" || /^\d+$/.test(String(value))) {
     const n = Number(value);
+    if (!(n > 0)) return null; // 0 is "not set", not 1970
     date = new Date(n < 1e12 ? n * 1000 : n);
   } else {
     date = new Date(String(value));

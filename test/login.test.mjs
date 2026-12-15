@@ -1,7 +1,7 @@
 // Tests for borrowing pi's or the Kimi Code CLI's login. Everything runs in a temp dir with fake
 // tokens and a fake OAuth server; nothing touches the real ~/.pi or ~/.kimi-code.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -132,20 +132,21 @@ test("every refresh refused: 'login' error and nothing written", async () => {
   assert.equal(existsSync(`${paths.piAuth}.lock`), false);
 });
 
-test("a network error stops at once and writes nothing", async () => {
+test("a network error tries each login server once and writes nothing", async () => {
   const { paths } = setup({ pi: piEntry("a", "r1", Date.now() - 1000), sidecar: sideEntry("b", "r2", Date.now() - 1000) });
   const before = readFileSync(paths.piAuth, "utf8");
   const server = oauthServer(["r1", "r2"], { network: true });
   await assert.rejects(createPiLogin({ paths, fetchImpl: server.fetchImpl }).getToken(), { kind: "network" });
-  assert.equal(server.calls.length, 1);
+  // no region: kimi.com, then kimi.ai; an unreachable server is not asked again this round
+  assert.deepEqual(server.calls.map((c) => new URL(c.url).host), ["auth.kimi.com", "auth.kimi.ai"]);
   assert.equal(readFileSync(paths.piAuth, "utf8"), before);
 });
 
-test("without a pi region both sides are tried", async () => {
+test("without a pi region both sides are tried, pi's default (kimi.com) first", async () => {
   const { paths } = setup({ pi: piEntry("a", "r1", Date.now() - 1000) });
   const server = oauthServer([]);
   await assert.rejects(createPiLogin({ paths, fetchImpl: server.fetchImpl }).getToken(), { kind: "login" });
-  assert.deepEqual(server.calls.map((c) => new URL(c.url).host), ["auth.kimi.ai", "auth.kimi.com"]);
+  assert.deepEqual(server.calls.map((c) => new URL(c.url).host), ["auth.kimi.com", "auth.kimi.ai"]);
 });
 
 test("a token the API refused is not handed out again", async () => {
@@ -211,8 +212,8 @@ test("the CLI's global token name matches what kimi-code 2.10 computes", () => {
 });
 
 test("config.toml decides which CLI login and region", () => {
-  assert.deepEqual(readKimiCodeConfig(GLOBAL_CONFIG), { name: GLOBAL_NAME, region: "global" });
-  assert.deepEqual(readKimiCodeConfig(`[providers."managed:kimi-code".oauth]\nkey = "oauth/kimi-code"\n`), { name: "kimi-code", region: "cn" });
+  assert.deepEqual(readKimiCodeConfig(GLOBAL_CONFIG), { name: GLOBAL_NAME, region: "global", oauthHost: "https://auth.kimi.ai" });
+  assert.deepEqual(readKimiCodeConfig(`[providers."managed:kimi-code".oauth]\nkey = "oauth/kimi-code"\n`), { name: "kimi-code", region: "cn", oauthHost: "https://auth.kimi.com" });
   assert.equal(readKimiCodeConfig(`[providers.other.oauth]\nkey = "oauth/x"\n`), null);
   assert.equal(readKimiCodeConfig(`[providers."managed:kimi-code".oauth]\nkey = "oauth/../../etc"\n`), null);
 });
@@ -291,4 +292,134 @@ test("a refused refresh token is never sent again", async () => {
   await assert.rejects(login.getToken(), { kind: "login" });
   await assert.rejects(login.getToken(), { kind: "login" });
   assert.equal(server.calls.length, 1);
+});
+
+// ---------------------------------------------------------------- review findings (2026-12-15)
+
+test("lock: a lock another process took over is neither touched nor removed", async () => {
+  const dir = mkdtempSync(join(os.tmpdir(), "kimi-lock-"));
+  const file = join(dir, "x");
+  const release = await lock(file, 5_000, 1000);
+  rmdirSync(`${file}.lock`);
+  mkdirSync(`${file}.lock`); // our lock looked stale to someone, who took it
+  const theirs = new Date(Date.now() - 2000);
+  utimesSync(`${file}.lock`, theirs, theirs);
+  const theirMtime = statSync(`${file}.lock`).mtimeMs;
+  await new Promise((r) => setTimeout(r, 1300)); // a keep-fresh tick
+  assert.equal(statSync(`${file}.lock`).mtimeMs, theirMtime, "bumping their mtime makes proper-lockfile throw ECOMPROMISED");
+  release();
+  assert.ok(existsSync(`${file}.lock`), "released someone else's lock");
+});
+
+test("invalid_grant nested in an error object counts as refused, so the next token is tried", async () => {
+  const { paths } = setup({ pi: piEntry("a", "dead", Date.now() - 1000), sidecar: sideEntry("b", "live", Date.now() - 2000), region: "global" });
+  const fetchImpl = async (url, init) => {
+    const rt = new URLSearchParams(init.body).get("refresh_token");
+    return rt === "live"
+      ? new Response(JSON.stringify({ access_token: "A2", refresh_token: "R2", expires_in: 900 }))
+      : new Response(JSON.stringify({ error: { code: "invalid_grant", message: "x" } }), { status: 400 });
+  };
+  assert.equal(await createPiLogin({ paths, fetchImpl }).getToken(), "A2");
+});
+
+test("a save that fails keeps the rotated pair in memory and saves it on the next poll", async () => {
+  const { paths } = setupKimiCode({ tokens: { [GLOBAL_NAME]: sideEntry("old", "R1", Date.now() - 1000) } });
+  const server = oauthServer(["R1"]);
+  const login = createLogin({ source: "kimi-code", paths, fetchImpl: server.fetchImpl });
+  const creds = join(paths.kimiCodeHome, "credentials");
+  chmodSync(creds, 0o500); // the disk refuses the write
+  try {
+    assert.equal(await login.getToken(), "new-access-1");
+  } finally {
+    chmodSync(creds, 0o700);
+  }
+  assert.deepEqual(readdirSync(creds).filter((f) => f.endsWith(".tmp")), [], "left a temp copy of the tokens");
+  assert.equal(await login.getToken(), "new-access-1"); // still usable from memory, and now saved
+  assert.equal(JSON.parse(readFileSync(sidecarOf(paths, GLOBAL_NAME), "utf8")).refresh_token, "new-refresh-1");
+  assert.equal(server.calls.length, 1, "R1 was already rotated; it must not be sent again");
+});
+
+test("a late save never overwrites a newer login", async () => {
+  const { paths } = setupKimiCode({ tokens: { [GLOBAL_NAME]: sideEntry("old", "R1", Date.now() - 1000) } });
+  const login = createLogin({ source: "kimi-code", paths, fetchImpl: oauthServer(["R1"]).fetchImpl });
+  const creds = join(paths.kimiCodeHome, "credentials");
+  chmodSync(creds, 0o500);
+  try {
+    await login.getToken();
+  } finally {
+    chmodSync(creds, 0o700);
+  }
+  writeFileSync(sidecarOf(paths, GLOBAL_NAME), JSON.stringify(sideEntry("relogin", "fresh-login", Date.now() + HOUR))); // `kimi login` again
+  await login.getToken();
+  assert.equal(JSON.parse(readFileSync(sidecarOf(paths, GLOBAL_NAME), "utf8")).refresh_token, "fresh-login");
+});
+
+test("kimi-code: pi's auth.json is only written under pi's lock", async () => {
+  const { paths } = setupKimiCode({
+    pi: piEntry("a", "shared", Date.now() - 1000),
+    tokens: { [GLOBAL_NAME]: sideEntry("a", "shared", Date.now() - 1000) },
+  });
+  mkdirSync(`${paths.piAuth}.lock`); // pi is mid-transaction
+  setTimeout(() => rmdirSync(`${paths.piAuth}.lock`), 600);
+  const server = oauthServer(["shared"]);
+  const started = Date.now();
+  await createLogin({ source: "kimi-code", paths, fetchImpl: server.fetchImpl }).getToken();
+  assert.ok(Date.now() - started >= 550, "did not wait for pi's lock");
+  assert.equal(JSON.parse(readFileSync(paths.piAuth, "utf8"))["kimi-coding"].refresh, "new-refresh-1"); // pi shared it: kept in step
+});
+
+test("pi: when auth.json appears mid-refresh it is not written (its lock was not held)", async () => {
+  const { paths } = setup({ sidecar: sideEntry("a", "r1", Date.now() - 1000), region: "global" });
+  const server = oauthServer(["r1"]);
+  const slow = async (url, init) => {
+    mkdirSync(join(paths.piAuth, ".."), { recursive: true });
+    writeFileSync(paths.piAuth, JSON.stringify({ "kimi-coding": piEntry("fresh", "pi-login", Date.now() + HOUR) })); // `/login` in pi now
+    return server.fetchImpl(url, init);
+  };
+  await createPiLogin({ paths, fetchImpl: slow }).getToken();
+  assert.equal(JSON.parse(readFileSync(paths.piAuth, "utf8"))["kimi-coding"].refresh, "pi-login");
+});
+
+test("a rejected token forces a refresh instead of falling back to an older one", async () => {
+  const { paths } = setup({
+    pi: piEntry("older", "r1", Date.now() + 10 * 60_000),
+    sidecar: sideEntry("newer", "r2", Date.now() + 14 * 60_000),
+    region: "global",
+  });
+  const server = oauthServer(["r2"]);
+  assert.equal(await createPiLogin({ paths, fetchImpl: server.fetchImpl }).getToken({ rejected: "newer" }), "new-access-1");
+});
+
+test("a refusal is remembered per login server: fixing pi's region lets it through", async () => {
+  const { paths } = setup({ pi: piEntry("a", "r1", Date.now() - 1000), region: "mainland-cn" });
+  const server = oauthServer(["r1"]);
+  const login = createPiLogin({ paths, fetchImpl: async (url, init) => (url.includes("kimi.com") ? new Response('{"error":"invalid_grant"}', { status: 400 }) : server.fetchImpl(url, init)) });
+  await assert.rejects(login.getToken(), { kind: "login" });
+  writeFileSync(paths.piKimiConfig, JSON.stringify({ region: "global" }));
+  assert.equal(await login.getToken(), "new-access-1");
+});
+
+test("config.toml: single quotes, header comments and a custom login host", async () => {
+  assert.deepEqual(
+    readKimiCodeConfig(`[providers.'managed:kimi-code'.oauth] # managed\nkey = '${"oauth/" + GLOBAL_NAME}'\noauth_host = 'https://auth.kimi.ai/'\n`),
+    { name: GLOBAL_NAME, region: "global", oauthHost: "https://auth.kimi.ai" },
+  );
+  assert.deepEqual(readKimiCodeConfig(`[providers."managed:kimi-code".oauth]\nkey = "oauth/kimi-code-env-x"\n`), { name: "kimi-code-env-x", region: null, oauthHost: null });
+  const { paths } = setupKimiCode({
+    config: `[providers."managed:kimi-code".oauth]\nkey = "oauth/kimi-code-env-x"\noauth_host = "https://auth.example.test"\n`,
+    tokens: { "kimi-code-env-x": sideEntry("a", "r1", Date.now() - 1000) },
+  });
+  const server = oauthServer(["r1"]);
+  await createLogin({ source: "kimi-code", paths, fetchImpl: server.fetchImpl }).getToken();
+  assert.deepEqual(server.calls.map((c) => c.url), ["https://auth.example.test/api/oauth/token"]);
+});
+
+test("a symlinked auth.json is written through, not replaced by a copy", async () => {
+  const { home, paths } = setup({ pi: piEntry("a", "r1", Date.now() - 1000), region: "global" });
+  const real = join(home, "dotfiles-auth.json");
+  renameSync(paths.piAuth, real);
+  symlinkSync(real, paths.piAuth);
+  await createPiLogin({ paths, fetchImpl: oauthServer(["r1"]).fetchImpl }).getToken();
+  assert.ok(lstatSync(paths.piAuth).isSymbolicLink());
+  assert.equal(JSON.parse(readFileSync(real, "utf8"))["kimi-coding"].refresh, "new-refresh-1");
 });

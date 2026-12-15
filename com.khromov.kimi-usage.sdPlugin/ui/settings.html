@@ -43,7 +43,7 @@
   <div class="row" id="apiKeyRow"><label for="apiKey">API key</label>
     <div class="ctl"><input id="apiKey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false"></div></div>
 
-  <div class="row"><label for="region">Region</label>
+  <div class="row" id="regionRow"><label for="region">Region</label>
     <div class="ctl"><select id="region">
       <option value="auto">Auto-detect</option>
       <option value="global">Global (kimi.ai)</option>
@@ -75,6 +75,10 @@
   let socket, context, actionUUID;
   let settings = {};
   let globals = {};
+  // Stream Deck replaces global settings wholesale, so nothing is saved until the
+  // current ones have arrived; edits made before that are queued and merged in.
+  let globalsLoaded = false;
+  let queued = {};
   const $ = (id) => document.getElementById(id);
 
   function send(message) {
@@ -85,6 +89,7 @@
 
   function showSource(source) {
     $("apiKeyRow").style.display = source === "apikey" ? "" : "none";
+    $("regionRow").style.display = source === "apikey" ? "" : "none"; // borrowed logins know their region
     for (const s of ["kimi-code", "pi", "apikey"]) $("hint-" + s).style.display = s === source ? "" : "none";
   }
 
@@ -98,6 +103,7 @@
   }
 
   function saveGlobals(patch) {
+    if (!globalsLoaded) { queued = Object.assign(queued, patch); return; }
     globals = Object.assign({}, globals, patch);
     send({ event: "setGlobalSettings", context, payload: globals });
     send({ event: "sendToPlugin", action: actionUUID, context, payload: { cmd: "reloadGlobals" } });
@@ -128,6 +134,11 @@
   // Save shortly after typing/pasting stops, so closing the panel never loses the key.
   $("apiKey").addEventListener("input", () => { clearTimeout(keyTimer); keyTimer = setTimeout(saveKey, 700); });
   $("apiKey").addEventListener("change", saveKey);
+  $("apiKey").addEventListener("blur", saveKey);
+  $("apiKey").addEventListener("paste", () => setTimeout(saveKey, 0));
+  // The panel can close at any moment: flush a key that was typed but not yet saved.
+  window.addEventListener("pagehide", saveKey);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveKey(); });
   $("source").addEventListener("change", (e) => {
     showSource(e.target.value);
     showStatus({ tone: "info", text: "Checking…" });
@@ -156,7 +167,13 @@
     };
     socket.onmessage = (event) => {
       const m = JSON.parse(event.data);
-      if (m.event === "didReceiveGlobalSettings") { globals = (m.payload && m.payload.settings) || {}; fill(); }
+      if (m.event === "didReceiveGlobalSettings") {
+        globals = (m.payload && m.payload.settings) || {};
+        const first = !globalsLoaded;
+        globalsLoaded = true;
+        if (first && Object.keys(queued).length) { saveGlobals(queued); queued = {}; }
+        fill();
+      }
       else if (m.event === "didReceiveSettings") { settings = (m.payload && m.payload.settings) || {}; fill(); }
       else if (m.event === "sendToPropertyInspector" && m.payload && m.payload.type === "status") showStatus(m.payload);
     };
