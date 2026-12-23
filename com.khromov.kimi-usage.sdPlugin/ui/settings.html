@@ -33,6 +33,12 @@
       <option value="weekly">Weekly (or monthly) only</option>
     </select></div></div>
 
+  <div class="row"><label for="quota">Bars</label>
+    <div class="ctl"><select id="quota">
+      <option value="left">Quota left (100% → 0%)</option>
+      <option value="used">Quota used (0% → 100%)</option>
+    </select></div></div>
+
   <div class="row"><label for="source">Login</label>
     <div class="ctl"><select id="source">
       <option value="kimi-code">Kimi Code CLI</option>
@@ -69,7 +75,7 @@
     Region follows pi's setting.</p>
   <p class="hint" id="hint-apikey">Paste a <a data-url="https://www.kimi.com/help/kimi-code/membership-guide">Kimi Code API key</a>
     (Kimi Code Console → API Keys).</p>
-  <p class="hint">These settings are shared by all Kimi keys. Pressing a key checks right away.</p>
+  <p class="hint">Show and Bars are set per key; the rest is shared by all Kimi keys. Pressing a key checks right away.</p>
 
 <script>
   let socket, context, actionUUID;
@@ -95,6 +101,7 @@
 
   function fill() {
     $("window").value = settings.window || "both";
+    $("quota").value = settings.quota === "used" ? "used" : "left";
     $("source").value = sourceOf(globals);
     showSource(sourceOf(globals));
     if (document.activeElement !== $("apiKey")) $("apiKey").value = globals.apiKey || "";
@@ -118,10 +125,12 @@
     $("meta").textContent = meta.join(" · ");
   }
 
-  $("window").addEventListener("change", (e) => {
-    settings = Object.assign({}, settings, { window: e.target.value });
+  function saveSettings(patch) {
+    settings = Object.assign({}, settings, patch);
     send({ event: "setSettings", context, payload: settings });
-  });
+  }
+  $("window").addEventListener("change", (e) => saveSettings({ window: e.target.value }));
+  $("quota").addEventListener("change", (e) => saveSettings({ quota: e.target.value }));
   let keyTimer;
   function saveKey() {
     clearTimeout(keyTimer);

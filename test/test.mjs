@@ -161,6 +161,29 @@ test("renders well-formed SVG for every state", () => {
   assert.match(kimi.renderBoth(u, { now: NOW }), />2h 17m</);
 });
 
+test("used mode inverts the number and the bar, but not the colours", () => {
+  // Fill of the first bar: the second <rect> with the bar's rounded corners.
+  const fills = (svg) => [...svg.matchAll(/<rect x="12" y="\d+" width="(\d+)" height="\d+" rx="\d+" fill="(#\w+)"/g)].map((m) => [Number(m[1]), m[2]]);
+  const at = (usedRatio) => ({ fiveHour: { usedRatio, resetAt: null }, weekly: null, monthly: null });
+  const draw = (ratio, options) => kimi.renderSingle(at(ratio), "5h", { now: NOW, ...options });
+
+  assert.match(draw(0.27), />73%</);
+  assert.deepEqual(fills(draw(0.27)), [[120, "#3a3a3c"], [88, "#34c759"]]);
+  assert.match(draw(0.27, { used: true }), />27%</);
+  assert.deepEqual(fills(draw(0.27, { used: true })), [[120, "#3a3a3c"], [32, "#34c759"]]);
+
+  assert.match(draw(0, { used: true }), />0%</);
+  assert.equal(fills(draw(0, { used: true })).length, 1, "nothing used: track only");
+  assert.match(draw(1, { used: true }), />100%</);
+  assert.deepEqual(fills(draw(1, { used: true })).at(-1), [120, "#ff453a"]);
+  assert.equal(fills(draw(0.93, { used: true })).at(-1)[1], "#ff9f0a");
+
+  const both = kimi.renderBoth(kimi.parseUsage(CURRENT), { now: NOW, used: true });
+  assert.match(both, />27%</);
+  assert.match(both, />60%</);
+  assert.match(kimi.renderBoth({ fiveHour: null, weekly: null, monthly: null }, { now: NOW, used: true }), />—</);
+});
+
 test("reset_time 0 means unknown, not 'resets now'", () => {
   const u = kimi.parseUsage({ usages: { limit_5h: { used_ratio: 0.2, reset_time: 0 }, limit_7d: { used_ratio: 0.1, reset_time: "0" } } });
   assert.equal(u.fiveHour.resetAt, null);

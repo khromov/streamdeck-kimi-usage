@@ -267,9 +267,10 @@ function imageFor(settings) {
   if (!globalsLoaded) return kimi.renderMessage(["Kimi", "…"]);
   if (cache.usage) {
     const stale = Boolean(cache.error) || Date.now() - cache.fetchedAt > 3 * intervalMs();
+    const used = settings.quota === "used";
     return which === "both"
-      ? kimi.renderBoth(cache.usage, { stale })
-      : kimi.renderSingle(cache.usage, which, { stale });
+      ? kimi.renderBoth(cache.usage, { stale, used })
+      : kimi.renderSingle(cache.usage, which, { stale, used });
   }
   if (cache.error) {
     switch (cache.error.kind) {

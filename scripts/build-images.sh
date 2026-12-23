@@ -25,10 +25,10 @@ echo "icons: $(ls com.khromov.kimi-usage.sdPlugin/imgs | tr '\n' ' ')"
 "$chrome" --headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=2 \
   --default-background-color=00000000 --window-size=696,212 --screenshot=docs/keys.png "file://$work/keys.html" >/dev/null 2>&1
 "$chrome" --headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=2 \
-  --window-size=380,322 --screenshot=docs/settings.png "file://$work/settings.html" >/dev/null 2>&1
+  --window-size=380,366 --screenshot=docs/settings.png "file://$work/settings.html" >/dev/null 2>&1
 echo "screenshots: docs/keys.png docs/settings.png"
 
 if [[ -n "${1:-}" ]]; then
-  shot "$work/preview.html" 720 560 "$1"
+  shot "$work/preview.html" 720 744 "$1"
   echo "preview: $1"
 fi

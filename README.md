@@ -24,5 +24,6 @@ To uninstall, delete the link from the Plugins folder and restart Stream Deck.
 
 ## Good to know
 
+- Bars count down from 100% left. To count up from 0% used instead, set **Bars** to **Quota used** in the key's settings.
 - With a Kimi Code CLI or pi login, the key renews that login when it expires, the same way those tools do, so they stay signed in. Details in [docs/how-it-works.md](docs/how-it-works.md).
 - Not affiliated with Moonshot AI or Elgato.

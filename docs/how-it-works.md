@@ -10,8 +10,9 @@ The key's **Login** setting picks where the login comes from:
 - **API key**: a Kimi Code API key (Kimi Code Console → API Keys). **Region** applies only here:
   Auto-detect tries kimi.ai (global) first, then kimi.com (mainland China).
 
-Settings are shared by every Kimi key. Bars show what is left: green, yellow at 30%,
-orange at 10%, red when used up. Grey numbers mean the last check failed and you are
+**Show** and **Bars** are set per key; the other settings are shared by every Kimi key.
+Bars show what is left by default, or what is used if you pick **Quota used**. Either way
+they are green, yellow at 30% left, orange at 10% left, red when used up. Grey numbers mean the last check failed and you are
 looking at the last good data. It checks every 2 minutes (1–10, configurable), after
 the Mac wakes, right after a window resets, and when you press the key.
 

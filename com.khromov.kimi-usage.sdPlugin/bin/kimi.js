@@ -274,24 +274,30 @@ function svg(body, stale) {
 </svg>`;
 }
 
-function bar(x, y, width, height, left, stale) {
-  const fill = left === null ? 0 : Math.round((width * left) / 100);
+/** The number and bar length to show: percent left, or percent used. Colours always follow percent left. */
+function shownPercent(left, used) {
+  return left !== null && used ? 100 - left : left;
+}
+
+function bar(x, y, width, height, left, stale, used) {
+  const percent = shownPercent(left, used);
+  const fill = percent === null ? 0 : Math.round((width * percent) / 100);
   const color = stale ? C.idle : colorFor(left);
   // Keep a sliver visible above 0% so "almost gone" never looks like "gone".
-  const shown = left !== null && left > 0 ? Math.max(fill, height) : fill;
+  const shown = percent !== null && percent > 0 ? Math.max(fill, height) : fill;
   const track = left === 0 && !stale ? C.emptyTrack : C.track;
   return `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${height / 2}" fill="${track}"/>` +
     (shown > 0 ? `<rect x="${x}" y="${y}" width="${shown}" height="${height}" rx="${height / 2}" fill="${color}"/>` : "");
 }
 
-function row(y0, label, window, now, stale) {
+function row(y0, label, window, now, stale, used) {
   const text = stale ? C.muted : C.text;
   const left = percentLeft(window);
   const reset = window ? formatCountdown(window.resetAt, now) : null;
   return `
   <text x="12" y="${y0 + 22}" font-family="${FONT}" font-size="22" font-weight="700" fill="${text}">${esc(label)}</text>
-  <text x="132" y="${y0 + 22}" text-anchor="end" font-family="${FONT}" font-size="22" font-weight="700" fill="${percentColor(left, stale)}">${left === null ? "—" : `${left}%`}</text>
-  ${bar(12, y0 + 30, 120, 12, left, stale)}
+  <text x="132" y="${y0 + 22}" text-anchor="end" font-family="${FONT}" font-size="22" font-weight="700" fill="${percentColor(left, stale)}">${left === null ? "—" : `${shownPercent(left, used)}%`}</text>
+  ${bar(12, y0 + 30, 120, 12, left, stale, used)}
   ${reset ? `<text x="12" y="${y0 + 58}" font-family="${FONT}" font-size="15" fill="${C.muted}">reset</text>
   <text x="132" y="${y0 + 58}" text-anchor="end" font-family="${FONT}" font-size="15" font-weight="700" fill="${C.muted}">${esc(reset)}</text>` : ""}`;
 }
@@ -300,27 +306,28 @@ function row(y0, label, window, now, stale) {
  * Both windows, stacked like the Claude key: 5H on top, W (or M) below.
  * Rows sit close together, leaving ~12px at the bottom: text nearer the edge
  * is distorted by the Neo's key lens.
+ * used: count up from 0% used instead of down from 100% left.
  */
-export function renderBoth(usage, { now = new Date(), stale = false } = {}) {
+export function renderBoth(usage, { now = new Date(), stale = false, used = false } = {}) {
   const long = longWindow(usage);
   return svg(
-    `${row(5, "5H", usage.fiveHour, now, stale)}
+    `${row(5, "5H", usage.fiveHour, now, stale, used)}
   <line x1="12" y1="69.5" x2="132" y2="69.5" stroke="${C.track}" stroke-width="1"/>
-  ${row(71, long.label, long.window, now, stale)}`,
+  ${row(71, long.label, long.window, now, stale, used)}`,
     stale,
   );
 }
 
 /** One window, big. which: "5h" | "weekly". */
-export function renderSingle(usage, which, { now = new Date(), stale = false } = {}) {
+export function renderSingle(usage, which, { now = new Date(), stale = false, used = false } = {}) {
   const long = longWindow(usage);
   const [label, window] = which === "5h" ? ["5H", usage.fiveHour] : [long.label === "M" ? "MONTH" : "WEEK", long.window];
   const left = percentLeft(window);
   const reset = window ? formatCountdown(window.resetAt, now) : null;
   return svg(
     `<text x="72" y="26" text-anchor="middle" font-family="${FONT}" font-size="17" font-weight="700" fill="${C.muted}">KIMI ${label}</text>
-  <text x="72" y="80" text-anchor="middle" font-family="${FONT}" font-size="46" font-weight="700" fill="${percentColor(left, stale)}">${left === null ? "—" : `${left}%`}</text>
-  ${bar(12, 92, 120, 14, left, stale)}
+  <text x="72" y="80" text-anchor="middle" font-family="${FONT}" font-size="46" font-weight="700" fill="${percentColor(left, stale)}">${left === null ? "—" : `${shownPercent(left, used)}%`}</text>
+  ${bar(12, 92, 120, 14, left, stale, used)}
   ${reset ? `<text x="72" y="132" text-anchor="middle" font-family="${FONT}" font-size="17" font-weight="700" fill="${C.muted}">${esc(reset === "now" ? "resets now" : `in ${reset}`)}</text>` : ""}`,
     stale,
   );
